@@ -46,7 +46,15 @@ No cloning or manual setup needed. Just configure your MCP client:
 }
 ```
 
-That's it. The `postinstall` script automatically applies all patches after `npm install`.
+That's it. All patches are applied automatically: by the `postinstall` script when npm runs it, and otherwise by the launcher the first time it starts.
+
+> **npm ≥ 12** does not run a dependency's install scripts unless you allow them, so under `npx` the `postinstall` is skipped and the launcher applies the patches on first start (it says so on stderr). This needs the install directory to be writable, which the `npx` cache is. For a global install into a directory you can't write to as the user running the server (e.g. `sudo npm install -g`), allow the script at install time instead:
+>
+> ```bash
+> npm install -g --allow-scripts=@liqi0816/chrome-devtools-mcp-rebrowser @liqi0816/chrome-devtools-mcp-rebrowser
+> ```
+>
+> The server refuses to start rather than run unpatched.
 
 ### Usage from source (development)
 
@@ -89,8 +97,11 @@ Then configure the MCP server to use the local entry point:
 ```
 launch.mjs (entry point)
   │
+  ├─ Applies any patch that is not in place yet (same code as
+  │   postinstall.mjs), and exits if that fails
+  │
   ├─ Imports patched puppeteer-core (node_modules/puppeteer-core)
-  │   └─ puppeteer-core@25.18.1 + rebrowser-patches applied
+  │   └─ puppeteer-core@26.3.0 + rebrowser-patches applied
   │
   ├─ Imports bundled puppeteer from chrome-devtools-mcp
   │   └─ node_modules/chrome-devtools-mcp/out/Default/gen/src/third_party/browser.js
@@ -100,7 +111,8 @@ launch.mjs (entry point)
   │
   └─ Delegates to chrome-devtools-mcp's main entry point
 
-postinstall.mjs (runs after npm install)
+postinstall.mjs (runs after npm install if npm allows install scripts,
+  │              and from launch.mjs at startup; idempotent)
   │
   ├─ Applies rebrowser-patches to puppeteer-core (with --fuzz=10), using
   │   the closest patch set rebrowser-patches ships + local per-file
@@ -121,15 +133,17 @@ DevToolsConnectionAdapter (patched, inside third_party/browser.js)
 - `rebrowser-puppeteer` (the drop-in replacement) is only available up to v24.8.1, but recent `chrome-devtools-mcp` releases require newer Puppeteer APIs (e.g., `page.emulateFocusedPage()` from v24.39+).
 - Solution: install a compatible `puppeteer-core` separately, apply `rebrowser-patches` to it, then redirect the bundled Puppeteer's calls through the patched version.
 
-### Why `puppeteer-core` and `rebrowser-patches` are pinned to exact versions
+### Why `chrome-devtools-mcp`, `puppeteer-core` and `rebrowser-patches` are pinned to exact versions
 
-You'll see `"puppeteer-core": "25.18.1"` and `"rebrowser-patches": "1.1.3"` (no caret) in `package.json`. This is deliberate — these two **must** move in lockstep:
+You'll see `"chrome-devtools-mcp": "1.17.0"`, `"puppeteer-core": "26.3.0"` and `"rebrowser-patches": "1.1.3"` (no caret) in `package.json`. This is deliberate — these three **must** move in lockstep.
+
+`chrome-devtools-mcp` is built against one specific Puppeteer release and calls whatever API that release has, while its `connect()`/`launch()` are redirected here to the separately installed `puppeteer-core`. If it floats ahead, it starts calling methods the pinned `puppeteer-core` doesn't have: `chrome-devtools-mcp` 1.17.0 (built on Puppeteer 26.3.0) calls `target.subtype()`, which fails with "target.subtype is not a function" on puppeteer-core 25.18.1. So `puppeteer-core` is pinned to the version `chrome-devtools-mcp` was built with (the `puppeteer` entry in its `devDependencies`).
 
 `rebrowser-patches` is a set of **line-by-line unified diffs** against puppeteer-core's compiled output. Any upstream puppeteer-core release can add/remove lines near a hunk and make the patch stop applying — even patch-level releases. For example, `rebrowser-patches@1.0.19` was cut against puppeteer-core 24.40.x, and newer puppeteer-core (24.41+) adds fields to `IsolatedWorld.js` that break hunks (see [issue #4](https://github.com/liqi0816/chrome-devtools-mcp-rebrowser/issues/4)). Conversely, a newer `rebrowser-patches` release could target a different puppeteer-core line layout and stop applying to 24.40.0.
 
-Since 1.1, `rebrowser-patches` ships one patch set per tested puppeteer-core version (`patches/puppeteer-core/<version>/lib.patch`); `postinstall.mjs` picks one with the same logic as rebrowser's own CLI (exact → newest same major.minor → newest overall). When the pinned puppeteer-core is newer than anything rebrowser has tested, files whose hunks no longer apply are re-anchored in this repo's `patches/puppeteer-core/<version>/lib.patch`, which replaces the upstream hunk for those files only. Currently puppeteer-core 25.18.1 uses rebrowser's 25.16.0 set plus local overrides for `cdp/WebWorker.js` and `cdp/utils.js`. The same file also carries one addition rebrowser doesn't have: a `cdp/Page.js` patch that restores console message collection (see [Console messages](#console-messages)).
+Since 1.1, `rebrowser-patches` ships one patch set per tested puppeteer-core version (`patches/puppeteer-core/<version>/lib.patch`); `postinstall.mjs` picks one with the same logic as rebrowser's own CLI (exact → newest same major.minor → newest overall). When the pinned puppeteer-core is newer than anything rebrowser has tested, files whose hunks no longer apply are re-anchored in this repo's `patches/puppeteer-core/<version>/lib.patch`, which replaces the upstream hunk for those files only. Currently puppeteer-core 26.3.0 uses rebrowser's 25.16.0 set plus local overrides for `cdp/WebWorker.js`, `cdp/utils.js` and `cdp/IsolatedWorld.js` (and its `.d.ts`). The same file also carries one addition rebrowser doesn't have: a `cdp/Page.js` patch that restores console message collection (see [Console messages](#console-messages)).
 
-Both pins are bumped together whenever a new `rebrowser-patches` release catches up to a newer puppeteer-core. The remaining dependencies (`chrome-devtools-mcp`, `diff`) still float on `^` ranges because their APIs are stable and the patches we apply use fuzzy matching.
+All three pins are bumped together, as part of this package's own version bump. The remaining dependency (`diff`) still floats on a `^` range because its API is stable.
 
 ## Flags
 
@@ -214,18 +228,21 @@ The `Console` domain is marked deprecated in the protocol, so a future Chrome ma
 - Enable remote debugging: go to `chrome://inspect/#remote-debugging`
 - Check that `DevToolsActivePort` file exists in Chrome's user data directory
 
+### "Could not apply the patches" (EACCES / EPERM / EROFS) on startup
+- npm ≥ 12 skipped the `postinstall` script and the install directory is read-only for the user running the server, so the launcher can't apply the patches either. Reinstall with `--allow-scripts=@liqi0816/chrome-devtools-mcp-rebrowser` (see [Usage via `npx`](#usage-via-npx-recommended)), or run the `node …/postinstall.mjs` command printed in the error once with write access.
+
 ### Patch fails with "FAILED" hunks
 - The installed `puppeteer-core` version drifted past what `rebrowser-patches` knows how to patch. `postinstall.mjs` prints the exact installed versions and a link to [issue #4](https://github.com/liqi0816/chrome-devtools-mcp-rebrowser/issues/4) when this happens. Re-run with `npx -y @liqi0816/chrome-devtools-mcp-rebrowser@latest` — the pinned `puppeteer-core` and `rebrowser-patches` in `package.json` should keep the install reproducible.
 
-### "emulateFocusedPage is not a function" (or similar)
-- Version mismatch: ensure `puppeteer-core` in `package.json` is a version whose API is supported by the bundled Puppeteer inside `chrome-devtools-mcp` (see the Version Compatibility table below).
+### "target.subtype is not a function", "emulateFocusedPage is not a function" (or similar)
+- Version mismatch: `chrome-devtools-mcp` is newer than the pinned `puppeteer-core` can serve. Ensure `puppeteer-core` in `package.json` is the version the pinned `chrome-devtools-mcp` was built with (see the Version Compatibility table below).
 
 ## Version Compatibility
 
 | Package | Version | Pinned? |
 |---------|---------|---------|
-| chrome-devtools-mcp | ^1.14.0 | floats (anchored regex patch) |
-| puppeteer-core | 25.18.1 | **exact** ([why](#why-puppeteer-core-and-rebrowser-patches-are-pinned-to-exact-versions)) |
-| rebrowser-patches | 1.1.3 | **exact** ([why](#why-puppeteer-core-and-rebrowser-patches-are-pinned-to-exact-versions)) |
+| chrome-devtools-mcp | 1.17.0 | **exact** ([why](#why-chrome-devtools-mcp-puppeteer-core-and-rebrowser-patches-are-pinned-to-exact-versions)) |
+| puppeteer-core | 26.3.0 | **exact** ([why](#why-chrome-devtools-mcp-puppeteer-core-and-rebrowser-patches-are-pinned-to-exact-versions)) |
+| rebrowser-patches | 1.1.3 | **exact** ([why](#why-chrome-devtools-mcp-puppeteer-core-and-rebrowser-patches-are-pinned-to-exact-versions)) |
 | diff | ^9.0.0 | floats |
 | Node.js | ≥ 20.19.0 | — |

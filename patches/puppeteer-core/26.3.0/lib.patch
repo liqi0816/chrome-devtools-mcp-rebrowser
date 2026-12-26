@@ -20,7 +20,7 @@
 -        });
 +        if (process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] !== '0') {
 +            // @ts-ignore
-+            process.env['REBROWSER_PATCHES_DEBUG'] && console.log('[rebrowser-patches][WebWorker] initialize', this.#targetType, this.#id);
++            process.env['REBROWSER_PATCHES_DEBUG'] && console.log('[rebrowser-patches][WebWorker] initialize', this.#target.type(), this.#id);
 +            // rebrowser-patches: manually create context
 +            const contextPayload = {
 +                id: -3,
@@ -119,3 +119,71 @@
      #onLogEntryAdded(event) {
          const { level, text, args, source, url, lineNumber, stackTrace } = event.entry;
          if (args) {
+--- a/lib/puppeteer/cdp/IsolatedWorld.d.ts
++++ b/lib/puppeteer/cdp/IsolatedWorld.d.ts
+@@ -14,10 +14,9 @@
+ import type { TimeoutSettings } from '../common/TimeoutSettings.js';
+ import type { EvaluateFunc, HandleFor } from '../common/types.js';
+ import { disposeSymbol } from '../util/disposable.js';
+-import type { ExecutionContext } from './ExecutionContext.js';
++import { ExecutionContext } from './ExecutionContext.js';
+ import type { CdpFrame } from './Frame.js';
+-import type { PUPPETEER_WORLD } from './IsolatedWorlds.js';
+-import type { MAIN_WORLD } from './IsolatedWorlds.js';
++import { MAIN_WORLD, PUPPETEER_WORLD } from './IsolatedWorlds.js';
+ import { CdpWebWorker } from './WebWorker.js';
+ /**
+  * @internal
+--- a/lib/puppeteer/cdp/IsolatedWorld.js
++++ b/lib/puppeteer/cdp/IsolatedWorld.js
+@@ -1,3 +1,4 @@
++//@ts-nocheck
+ /**
+  * @license
+  * Copyright 2019 Google Inc.
+@@ -6,9 +7,11 @@
+ import { firstValueFrom, map, raceWith } from '../../third_party/rxjs/rxjs.js';
+ import { Realm } from '../api/Realm.js';
+ import { EventEmitter } from '../common/EventEmitter.js';
+-import { fromEmitterEvent, timeout, withSourcePuppeteerURLIfNone, } from '../common/util.js';
++import { fromEmitterEvent, timeout, withSourcePuppeteerURLIfNone, UTILITY_WORLD_NAME, } from '../common/util.js';
+ import { disposeSymbol } from '../util/disposable.js';
+ import { CdpElementHandle } from './ElementHandle.js';
++import { ExecutionContext } from './ExecutionContext.js';
++import { MAIN_WORLD, PUPPETEER_WORLD } from './IsolatedWorlds.js';
+ import { CdpJSHandle } from './JSHandle.js';
+ import { CdpWebWorker } from './WebWorker.js';
+ /**
+@@ -73,6 +76,23 @@
+      * Waits for the next context to be set on the isolated world.
+      */
+     async #waitForExecutionContext() {
++        const fixMode = process.env['REBROWSER_PATCHES_RUNTIME_FIX_MODE'] || 'addBinding';
++        // rebrowser-patches: there are no Runtime events in any patched mode, so create the context lazily
++        // (alwaysIsolated/enableDisable used to wait here forever for frames attached after the session started)
++        if (fixMode !== '0') {
++            const isMainWorld = this.#frameOrWorker.worlds[MAIN_WORLD] === this;
++            process.env['REBROWSER_PATCHES_DEBUG'] && console.log(`[rebrowser-patches][waitForExecutionContext] frameId = ${this.#frameOrWorker._id}, isMainWorld = ${isMainWorld}`);
++            const contextPayload = {
++                id: isMainWorld ? -1 : -2,
++                name: isMainWorld ? '' : UTILITY_WORLD_NAME,
++                auxData: {
++                    frameId: this.#frameOrWorker._id,
++                }
++            };
++            const context = new ExecutionContext(this.client, contextPayload, this, this.#logger);
++            this.setContext(context);
++            return context;
++        }
+         const error = new Error('Execution context was destroyed');
+         const result = await firstValueFrom(fromEmitterEvent(this.#emitter, 'context').pipe(raceWith(fromEmitterEvent(this.#emitter, 'disposed').pipe(map(() => {
+             // The message has to match the CDP message expected by the WaitTask class.
+@@ -110,6 +130,8 @@
+         if (!context) {
+             context = await this.#waitForExecutionContext();
+         }
++        // rebrowser-patches: make sure id is acquired
++        await context.acquireContextId();
+         const { object } = await this.client.send('DOM.resolveNode', {
+             backendNodeId: backendNodeId,
+             executionContextId: context.id,

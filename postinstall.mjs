@@ -1,20 +1,27 @@
 #!/usr/bin/env node
 
 /**
- * Postinstall script — auto-applies rebrowser-patches and the
- * DevToolsConnectionAdapter patch so that `npx chrome-devtools-mcp-rebrowser`
- * works out of the box with zero manual setup.
+ * Applies rebrowser-patches and the DevToolsConnectionAdapter patch so that
+ * `npx chrome-devtools-mcp-rebrowser` works out of the box with zero manual
+ * setup.
  *
  * Uses the pure-JS `diff` (jsdiff) library to apply unified patches,
  * eliminating platform-specific differences between macOS/Linux/Windows
  * `patch` binaries.
  *
- * Runs after `npm install` (via package.json "postinstall" script).
+ * Runs in two places, and is idempotent so that both can run:
+ *  - after `npm install`, via the package.json "postinstall" script;
+ *  - at startup, from launch.mjs (`applyPatches`). npm ≥ 12 does not run a
+ *    dependency's install scripts unless the user allows them, so under
+ *    `npx`, `npm install -g` or as a dependency the postinstall is usually
+ *    skipped and the launcher is what applies the patches.
  */
 
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { parsePatch, applyPatch } from 'diff';
 // rebrowser-patches >= 1.1 ships one patch set per upstream version under
 // patches/<package>/<version>/; reuse its own selection logic (exact match →
@@ -33,6 +40,24 @@ const require = createRequire(import.meta.url);
  */
 function pkgDir(packageName) {
   return dirname(require.resolve(`${packageName}/package.json`));
+}
+
+/**
+ * Write a file through a temporary sibling + rename, so that another launcher
+ * starting at the same moment never imports a half-written module.
+ * @param {string} dest
+ * @param {string} content
+ */
+async function writeFileAtomic(dest, content) {
+  const tmp = `${dest}.${process.pid}.tmp`;
+  await writeFile(tmp, content);
+  try {
+    await rename(tmp, dest);
+  } catch {
+    // Windows refuses to replace a file that another process has open.
+    await writeFile(dest, content);
+    await rm(tmp, { force: true });
+  }
 }
 
 /**
@@ -125,7 +150,7 @@ async function applyMultiPatch(targetDir, patchContent, { maxFuzz , filter } = {
     if (result !== false) {
       const dest = join(targetDir, rel);
       if (isNewFile) await mkdir(dirname(dest), { recursive: true });
-      await writeFile(dest, result);
+      await writeFileAtomic(dest, result);
       stats.applied++;
     } else {
       stats.failed.push(rel);
@@ -151,7 +176,7 @@ function pkgVersion(packageName) {
  * Print a big, impossible-to-miss error block with diagnostic info and a link to
  * the known-compatibility issue. Tuned specifically for issue #4: a
  * `puppeteer-core` / `rebrowser-patches` version mismatch silently produces an
- * unpatchable install. Both are now pinned exact in package.json, so this path
+ * unpatchable install. They are now pinned exact in package.json, so this path
  * should only fire if a user has overridden the pins or is running from a fork.
  *
  * @param {string} stage — human-readable stage name that failed
@@ -176,7 +201,7 @@ function printPatchFailureReport(stage, failed, versions) {
     '  https://github.com/liqi0816/chrome-devtools-mcp-rebrowser/issues/4',
     '',
     'Quickest workaround: pin the known-good versions locally, e.g.',
-    '  npx -y @liqi0816/chrome-devtools-mcp-rebrowser@1.0.4',
+    '  npx -y @liqi0816/chrome-devtools-mcp-rebrowser@1.0.5',
     '(or whatever the latest published version is).',
     '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━',
     '',
@@ -184,8 +209,16 @@ function printPatchFailureReport(stage, failed, versions) {
   console.error(lines.join('\n'));
 }
 
-async function main() {
-  console.log('\n🔧 chrome-devtools-mcp-rebrowser: postinstall\n');
+/**
+ * Apply every patch that is not applied yet.
+ *
+ * @param {object} [options]
+ * @param {(line: string) => void} [options.log] — progress output. The launcher
+ *   must keep stdout clean (it is the MCP transport), so it passes its own.
+ * @returns {Promise<{applied: number, skipped: number}>} how many patch targets
+ *   were written by this call, and how many were already in place
+ */
+export async function applyPatches({ log = console.log } = {}) {
 
   const puppeteerCoreDir = pkgDir('puppeteer-core');
   const chromeDevtoolsMcpDir = pkgDir('chrome-devtools-mcp');
@@ -198,17 +231,17 @@ async function main() {
     'rebrowser-patches': pkgVersion('rebrowser-patches'),
     'chrome-devtools-mcp': pkgVersion('chrome-devtools-mcp'),
   };
-  console.log('Installed:', Object.entries(versions).map(([k, v]) => `${k}@${v}`).join(', '));
-  console.log('');
+  log('Installed: ' + Object.entries(versions).map(([k, v]) => `${k}@${v}`).join(', '));
+  log('');
 
   // 1. Apply rebrowser-patches to puppeteer-core
-  console.log('--- Applying rebrowser-patches to puppeteer-core ---');
+  log('--- Applying rebrowser-patches to puppeteer-core ---');
   const resolved = resolvePatchVersion('puppeteer-core', versions['puppeteer-core'], 'lib');
   if (!resolved) {
     printPatchFailureReport('rebrowser-patches → puppeteer-core', ['(no lib.patch shipped for puppeteer-core)'], versions);
     throw new Error('No rebrowser-patches lib.patch found for puppeteer-core');
   }
-  console.log(`  Using rebrowser patch set ${resolved.version}` +
+  log(`  Using rebrowser patch set ${resolved.version}` +
     (resolved.exact ? '' : ` (closest match; not tested upstream on ${versions['puppeteer-core']})`));
   const rebrowserPatch = await readFile(resolved.path, 'utf8');
 
@@ -220,7 +253,7 @@ async function main() {
     overridePatches = parsePatch(await readFile(
       join(ownDir, 'patches', 'puppeteer-core', versions['puppeteer-core'], 'lib.patch'), 'utf8',
     ));
-    console.log(`  Local overrides: ${overridePatches.map(fp => fp.oldFileName.slice(2)).join(', ')}`);
+    log(`  Local overrides: ${overridePatches.map(fp => fp.oldFileName.slice(2)).join(', ')}`);
   } catch (e) {
     if (e.code !== 'ENOENT') throw e;
   }
@@ -229,7 +262,7 @@ async function main() {
     .filter(({ oldFileName }) => !oldFileName.startsWith('a/lib/es5-iife') && !overridden.has(oldFileName));
 
   const r1 = await applyMultiPatch(puppeteerCoreDir, [...upstreamPatches, ...overridePatches], { maxFuzz: 10 });
-  console.log(`  ✔ ${r1.applied} applied, ${r1.skipped} skipped`);
+  log(`  ✔ ${r1.applied} applied, ${r1.skipped} skipped`);
   if (r1.failed.length) {
     printPatchFailureReport('rebrowser-patches → puppeteer-core', r1.failed, versions);
     throw new Error(`Failed patches: ${r1.failed.join(', ')}`);
@@ -240,13 +273,14 @@ async function main() {
   // ~900 KB line) into third_party/browser.js, so a unified diff is impractical.
   // Instead, anchor on the adapter's send() signature + its unique error string
   // and inject the guard using whatever parameter names the minifier chose.
-  console.log('--- Applying DevToolsConnectionAdapter patch ---');
+  log('--- Applying DevToolsConnectionAdapter patch ---');
   const adapterRel = join('out', 'Default', 'gen', 'src', 'third_party', 'browser.js');
   const adapterPath = join(chromeDevtoolsMcpDir, adapterRel);
   const adapterSrc = await readFile(adapterPath, 'utf8');
   const MARKER = '/*rebrowser-patches:DevToolsConnectionAdapter*/';
-  if (adapterSrc.includes(MARKER)) {
-    console.log('  ✔ 0 applied, 1 skipped');
+  const adapterPatched = adapterSrc.includes(MARKER);
+  if (adapterPatched) {
+    log('  ✔ 0 applied, 1 skipped');
   } else {
     const anchor = /send\(([\w$]+),([\w$]+),([\w$]+)\)\{if\(\3===void 0\)throw new Error\("Attempting to send on the root session\. This must not happen"\);/g;
     const matches = [...adapterSrc.matchAll(anchor)];
@@ -263,14 +297,29 @@ async function main() {
       `process.env.REBROWSER_PATCHES_DEBUG&&console.error("[rebrowser-patches][DevToolsConnection] Blocked Runtime.enable on session",${sessionId});` +
       `return Promise.resolve({result:{}})}`;
     const idx = matches[0].index + m.length;
-    await writeFile(adapterPath, adapterSrc.slice(0, idx) + guard + adapterSrc.slice(idx));
-    console.log('  ✔ 1 applied, 0 skipped');
+    await writeFileAtomic(adapterPath, adapterSrc.slice(0, idx) + guard + adapterSrc.slice(idx));
+    log('  ✔ 1 applied, 0 skipped');
   }
 
-  console.log('\n✅ All patches applied. Ready to use!\n');
+  return {
+    applied: r1.applied + (adapterPatched ? 0 : 1),
+    skipped: r1.skipped + (adapterPatched ? 1 : 0),
+  };
 }
 
-main().catch((err) => {
-  console.error(err.message || err);
-  process.exit(1);
-});
+/** Whether this file is the script being run, as opposed to imported by launch.mjs. */
+function isMain() {
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return false; }
+}
+
+if (isMain()) {
+  console.log('\n🔧 chrome-devtools-mcp-rebrowser: postinstall\n');
+  try {
+    await applyPatches();
+    console.log('\n✅ All patches applied. Ready to use!\n');
+  } catch (err) {
+    console.error(err.message || err);
+    process.exit(1);
+  }
+}
